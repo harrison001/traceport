@@ -51,4 +51,14 @@ extern NSString * const kAudioMuteChangedNotification;
 + (BOOL)isAudioMuted;
 + (void)setAudioMuted:(BOOL)muted;
 
+/// Posted when the on-screen microphone button is shown or hidden (same reason as the mute one:
+/// the menus offering the choice and the stream view drawing the button are different objects).
+extern NSString * const kMicButtonShownChangedNotification;
+
+/// Whether the stream shows its round microphone button. Shown unless turned off in the key bar's
+/// ⋯ menu; remembered across sessions. Hiding the button leaves the microphone as it is — a call
+/// in progress keeps sending your voice.
++ (BOOL)isMicButtonShown;
++ (void)setMicButtonShown:(BOOL)shown;
+
 @end

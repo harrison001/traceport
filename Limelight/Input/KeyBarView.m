@@ -303,6 +303,10 @@ static NSString *KeyBarProfileKey(NSString *hostKey, NSString *appName) {
                                              selector:@selector(refreshSettingsMenu)
                                                  name:kAudioMuteChangedNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(refreshSettingsMenu)
+                                                 name:kMicButtonShownChangedNotification
+                                               object:nil];
 
     self.backgroundColor = [UIColor clearColor];
 
@@ -1535,8 +1539,20 @@ static NSString *KeyBarProfileKey(NSString *hostKey, NSString *appName) {
         [Connection setAudioMuted:![Connection isAudioMuted]];
     }];
     sound.state = muted ? UIMenuElementStateOff : UIMenuElementStateOn;
+
+    // The round microphone button on the stream, beside Sound because it is the same kind of
+    // choice: some sessions never use the microphone and the button just covers the picture.
+    BOOL micShown = [Connection isMicButtonShown];
+    UIAction *mic =
+        [UIAction actionWithTitle:@"Mic Button"
+                            image:[UIImage systemImageNamed:micShown ? @"mic" : @"mic.slash"]
+                       identifier:nil
+                          handler:^(__kindof UIAction *sender) {
+        [Connection setMicButtonShown:![Connection isMicButtonShown]];
+    }];
+    mic.state = micShown ? UIMenuElementStateOn : UIMenuElementStateOff;
     [sections addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil
-                                      options:UIMenuOptionsDisplayInline children:@[sound]]];
+                                      options:UIMenuOptionsDisplayInline children:@[sound, mic]]];
 
     if (_content != KeyBarContentKeyboard) {
         [sections addObject:[self catalogueMenu]];

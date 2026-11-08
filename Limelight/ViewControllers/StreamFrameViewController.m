@@ -406,6 +406,12 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
                                                  name: UIApplicationDidBecomeActiveNotification
                                                object: nil];
     
+#if !TARGET_OS_TV
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(micButtonShownChanged)
+                                                 name:kMicButtonShownChangedNotification
+                                               object:nil];
+#endif
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(pictureInPictureClosed:)
                                                  name:VideoDecoderRendererPictureInPictureClosedNotification
@@ -994,7 +1000,18 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     _micButton.accessibilityLabel = @"Microphone";
     [_micButton addTarget:self action:@selector(micButtonTapped) forControlEvents:UIControlEventTouchUpInside];
     [self updateMicButton];
+    _micButton.hidden = ![Connection isMicButtonShown];
     [self.view addSubview:_micButton];
+}
+
+/// Shown or hidden from the key bar's menu. Only the button: the microphone keeps doing whatever
+/// it was doing, so hiding it mid-call does not cut your voice off.
+- (void)micButtonShownChanged {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self micButtonShownChanged]; });
+        return;
+    }
+    _micButton.hidden = ![Connection isMicButtonShown];
 }
 
 - (void)updateMicButton {

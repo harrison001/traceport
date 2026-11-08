@@ -123,6 +123,7 @@ static void WatchAudioSession(void) {
 static atomic_bool audioMuted;
 
 NSString * const kAudioMuteChangedNotification = @"AudioMuteChanged";
+NSString * const kMicButtonShownChangedNotification = @"MicButtonShownChanged";
 
 static VideoDecoderRenderer* renderer;
 
@@ -490,6 +491,16 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
     }
 
     [[NSNotificationCenter defaultCenter] postNotificationName:kAudioMuteChangedNotification
+                                                        object:nil];
+}
+
++ (BOOL)isMicButtonShown {
+    return ![[NSUserDefaults standardUserDefaults] boolForKey:@"micButtonHidden"];
+}
+
++ (void)setMicButtonShown:(BOOL)shown {
+    [[NSUserDefaults standardUserDefaults] setBool:!shown forKey:@"micButtonHidden"];
+    [[NSNotificationCenter defaultCenter] postNotificationName:kMicButtonShownChangedNotification
                                                         object:nil];
 }
 
