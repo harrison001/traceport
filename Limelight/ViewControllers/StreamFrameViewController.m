@@ -368,7 +368,7 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     [self.view addGestureRecognizer:_playPauseTapGestureRecognizer];
 
 #else
-    _exitSwipeRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped)];
+    _exitSwipeRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped:)];
     _exitSwipeRecognizer.edges = UIRectEdgeLeft;
     _exitSwipeRecognizer.delaysTouchesBegan = NO;
     _exitSwipeRecognizer.delaysTouchesEnded = NO;
@@ -981,7 +981,13 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     [self returnToMainFrame];
 }
 
-- (void)edgeSwiped {
+/// A continuous gesture calls its action on every state change (began, each move, ended), so
+/// acting on all of them ended the stream three to six times per swipe. Once, when it begins —
+/// the same moment the first of those calls used to land, so it feels the same.
+- (void)edgeSwiped:(UIScreenEdgePanGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) {
+        return;
+    }
     Log(LOG_I, @"User swiped to end stream");
     
     [self returnToMainFrame];
