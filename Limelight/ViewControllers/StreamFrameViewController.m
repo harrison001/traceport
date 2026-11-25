@@ -23,6 +23,7 @@
 #include <netdb.h>
 #include <unistd.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMotion/CoreMotion.h>
 
 #if !TARGET_OS_TV
 // Sends this phone's microphone to the host, where TracePort's gateway feeds it into the remote
@@ -32,8 +33,11 @@
 // suppression, which matters because the other party's voice is playing from this phone's speaker.
 @interface TPMicUplink : NSObject
 @property (nonatomic, readonly) BOOL running;
+/// Called on the main queue when the phone goes to the ear or comes away from it.
+@property (nonatomic, copy) void (^onEar)(BOOL atEar);
 - (NSString *)startWithHost:(NSString *)host;   // nil on success, otherwise why it failed
 - (void)stop;
+- (void)leaveEar;       // the owner says the phone is not at the ear after all
 @end
 
 static const int kMicPort = 48110;
@@ -51,6 +55,143 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     struct sockaddr_storage _addr;
     socklen_t _addrLen;
     uint32_t _seq;
+    NSString *_host;
+    NSMutableArray *_observers;
+    CMMotionManager *_motion;
+    AVAudioFormat *_sinkFormat;
+    BOOL _atEar;
+    BOOL _restarting;
+    double _gx, _gy, _gz;
+    int _earVotes;
+    int _motionTicks;
+}
+
+// **Speaker on the table, earpiece at the ear.** While the microphone is on, lifting the phone to
+// the ear moves the sound to the earpiece and blanks the screen (the owner covers it and swallows
+// touches, so a cheek presses nothing); taking it away brings the speaker and the picture back.
+// On the speaker the far end hears itself faintly through this phone's microphone whatever the
+// echo canceller does; at the ear there is nothing for the microphone to pick up.
+//
+// **Not the proximity sensor.** iOS only runs it while the interface is in portrait, and a
+// desktop stream is landscape: with monitoring enabled the state never changed once (tried
+// 2026-11-25). What does change is how the phone is held: watching a landscape stream its long
+// edge is level, at the ear it stands on end, top up. Gravity along the phone's long axis says
+// which, in any interface orientation. A portrait stream (the remote phone) is also held on end,
+// and there the sensor does work, so for that shape it decides instead.
+//
+// Headphones and Bluetooth are left alone — the override only ever chooses between the phone's
+// own two outputs.
+- (void)applyRoute {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    AVAudioSessionPortDescription *out = session.currentRoute.outputs.firstObject;
+    BOOL builtIn = out == nil || [out.portType isEqualToString:AVAudioSessionPortBuiltInSpeaker]
+                              || [out.portType isEqualToString:AVAudioSessionPortBuiltInReceiver];
+    if (!builtIn) return;
+    NSString *want = _atEar ? AVAudioSessionPortBuiltInReceiver : AVAudioSessionPortBuiltInSpeaker;
+    if (out != nil && [out.portType isEqualToString:want]) return;
+    NSError *err = nil;
+    [session overrideOutputAudioPort:_atEar ? AVAudioSessionPortOverrideNone : AVAudioSessionPortOverrideSpeaker error:&err];
+    Log(LOG_I, @"Mic uplink: sound to the %@%@", _atEar ? @"earpiece" : @"speaker",
+        err ? [NSString stringWithFormat:@" failed: %@", err.localizedDescription] : @"");
+}
+
+- (void)setAtEar:(BOOL)atEar why:(NSString *)why {
+    if (atEar == _atEar) return;
+    _atEar = atEar;
+    Log(LOG_I, @"Mic uplink: %@ (%@; gravity %.2f %.2f %.2f)", atEar ? @"at the ear" : @"away from the ear", why, _gx, _gy, _gz);
+    [self applyRoute];
+    if (self.onEar) self.onEar(atEar);
+}
+
+- (void)leaveEar {
+    _earVotes = -60;                         // and do not go straight back: three seconds' grace
+    [self setAtEar:NO why:@"double tap"];
+}
+
+- (void)watchRoute {
+    _observers = [NSMutableArray array];
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    __weak TPMicUplink *weakSelf = self;
+    BOOL portraitUI = UIScreen.mainScreen.bounds.size.height > UIScreen.mainScreen.bounds.size.width;
+    if (portraitUI) {
+        [UIDevice currentDevice].proximityMonitoringEnabled = YES;
+        [_observers addObject:[nc addObserverForName:UIDeviceProximityStateDidChangeNotification object:nil
+                                               queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+            [weakSelf setAtEar:[UIDevice currentDevice].proximityState why:@"proximity sensor"];
+        }]];
+    } else {
+        _motion = [[CMMotionManager alloc] init];
+        _motion.accelerometerUpdateInterval = 0.05;
+        _gx = _gy = _gz = 0; _earVotes = 0;
+        [_motion startAccelerometerUpdatesToQueue:[NSOperationQueue mainQueue] withHandler:^(CMAccelerometerData *d, NSError *e) {
+            TPMicUplink *me = weakSelf;
+            if (me == nil || d == nil) return;
+            // Smooth over ~0.3 s: a hand is never still, and walking adds more.
+            me->_gx += 0.15 * (d.acceleration.x - me->_gx);
+            me->_gy += 0.15 * (d.acceleration.y - me->_gy);
+            me->_gz += 0.15 * (d.acceleration.z - me->_gz);
+            // y is the long axis (-1 with the top straight up), x the short one (±1 held level for a
+            // landscape picture), z through the screen (-1 lying face-up).
+            //
+            // "On end" alone was not enough (2026-11-25): tipping a landscape phone up a little, or
+            // holding it upright to look at, both read as the ear. What the ear has that those do
+            // not is all three at once: top up, **leaning** — the bottom swings toward the mouth,
+            // so some of gravity lies along x, where an upright phone held to read has none — and
+            // the screen turned sideways toward the head rather than tilted back toward the eyes.
+            // And not close to level, which is the way a landscape picture is held.
+            //   seen at the ear:   (-0.43 -0.68 -0.36) (-0.61 -0.68 -0.28) (-0.49 -0.72 0.42) (-0.38 -0.74 -0.41)
+            //   seen while looking: (0.10 -0.60 -0.77) (0.03 -0.83 -0.33)
+            const double ax = fabs(me->_gx);
+            BOOL up = me->_atEar
+                ? (me->_gy < -0.35 && me->_gz > -0.80)                       // stay until clearly level or laid down
+                : (me->_gy < -0.62 && ax > 0.25 && ax < 0.65 && me->_gz > -0.55);
+            if (++me->_motionTicks % 40 == 0) {                              // every 2 s, for tuning from the log
+                Log(LOG_I, @"Mic uplink: held %.2f %.2f %.2f%@", me->_gx, me->_gy, me->_gz, me->_atEar ? @" (ear)" : @"");
+            }
+            if (up == me->_atEar) { me->_earVotes = 0; return; }
+            if (++me->_earVotes >= (up ? 10 : 6)) {      // 0.5 s to go to the ear, 0.3 s to come back
+                me->_earVotes = 0;
+                [me setAtEar:up why:@"how it is held"];
+            }
+        }];
+    }
+    // iOS drops the override when the route changes under it (headphones pulled out, a call ending).
+    [_observers addObject:[nc addObserverForName:AVAudioSessionRouteChangeNotification object:nil
+                                           queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+        NSUInteger reason = [n.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+        if (reason != AVAudioSessionRouteChangeReasonOverride) [weakSelf applyRoute];
+    }]];
+    // Moving between speaker and earpiece can change the hardware format, and the engine stops
+    // when it does. Build it again on the new format.
+    AVAudioEngine *engine = _engine;
+    [_observers addObject:[nc addObserverForName:AVAudioEngineConfigurationChangeNotification object:engine
+                                           queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+        TPMicUplink *me = weakSelf;
+        if (me == nil || me->_engine != engine || !me->_running || engine.isRunning) return;
+        // Same hardware format: the graph is still good, it only needs starting again.
+        AVAudioFormat *now = [engine.inputNode outputFormatForBus:0];
+        if (me->_sinkFormat != nil && [now isEqual:me->_sinkFormat] && [engine startAndReturnError:nil]) {
+            Log(LOG_I, @"Mic uplink: audio configuration changed, engine started again");
+            return;
+        }
+        Log(LOG_I, @"Mic uplink: audio configuration changed (%.0f Hz, %u ch), rebuilding", now.sampleRate, (unsigned)now.channelCount);
+        NSString *host = me->_host;
+        uint32_t seq = me->_seq;
+        me->_restarting = YES;
+        [me stop];
+        NSString *err = [me startWithHost:host];
+        me->_restarting = NO;
+        me->_seq = seq;                      // the receiver follows sequence numbers; do not rewind
+        if (err != nil) Log(LOG_W, @"Mic uplink: restart failed: %@", err);
+    }]];
+}
+
+- (void)unwatchRoute {
+    for (id o in _observers) [[NSNotificationCenter defaultCenter] removeObserver:o];
+    _observers = nil;
+    [_motion stopAccelerometerUpdates];
+    _motion = nil;
+    [UIDevice currentDevice].proximityMonitoringEnabled = NO;
 }
 
 // The stream's host string may carry a port ("host:port", "[v6]:port") or be a bare IPv6 address.
@@ -87,11 +228,12 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
 
     NSError *err = nil;
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    // Play-and-record in voice-chat mode turns on the system's echo cancellation; keep the stream's
-    // audio on the speaker and mixed rather than ducked.
+    // Play-and-record in voice-chat mode turns on the system's echo cancellation; the stream's
+    // audio stays mixed rather than ducked. No DefaultToSpeaker: with it the earpiece cannot be
+    // reached at all. The speaker is chosen by applyRoute instead, whenever the phone is not at the ear.
     if (![session setCategory:AVAudioSessionCategoryPlayAndRecord
                          mode:AVAudioSessionModeVoiceChat
-                      options:AVAudioSessionCategoryOptionDefaultToSpeaker | AVAudioSessionCategoryOptionAllowBluetooth | AVAudioSessionCategoryOptionMixWithOthers
+                      options:AVAudioSessionCategoryOptionAllowBluetooth | AVAudioSessionCategoryOptionMixWithOthers
                         error:&err]) {
         [self stop];
         return [NSString stringWithFormat:@"Audio session: %@", err.localizedDescription];
@@ -99,6 +241,7 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     // Ask for 10 ms I/O buffers so audio comes out of the hardware in small, evenly spaced pieces.
     [session setPreferredIOBufferDuration:0.01 error:nil];
     [session setActive:YES error:nil];
+    [self applyRoute];        // before the engine exists, so the choice does not stop it
 
     _engine = [[AVAudioEngine alloc] init];
     AVAudioInputNode *input = _engine.inputNode;
@@ -127,6 +270,7 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     _sendQueue = dispatch_queue_create("io.traceone.mic-uplink", DISPATCH_QUEUE_SERIAL);
     __weak TPMicUplink *weakSelf = self;
     AVAudioFormat *sinkFormat = inFormat;
+    _sinkFormat = inFormat;
     _sink = [[AVAudioSinkNode alloc] initWithReceiverBlock:^OSStatus(const AudioTimeStamp *timestamp,
                                                                     AVAudioFrameCount frameCount,
                                                                     const AudioBufferList *inputData) {
@@ -153,6 +297,9 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
         return [NSString stringWithFormat:@"Microphone: %@", err.localizedDescription];
     }
     _running = YES;
+    _host = host;
+    [self watchRoute];
+    [self applyRoute];
     Log(LOG_I, @"Mic uplink started to %@:%d (%.0f Hz in)", bare, kMicPort, inFormat.sampleRate);
     return nil;
 }
@@ -188,6 +335,8 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
 }
 
 - (void)stop {
+    [self unwatchRoute];
+    if (_atEar && !_restarting) { _atEar = NO; if (self.onEar) self.onEar(NO); }
     if (_engine != nil) {
         [_engine stop];
         if (_sink != nil) {
@@ -248,6 +397,8 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     CGPoint _lastTwoFingerTranslation;
     UIScreenEdgePanGestureRecognizer *_phoneHomeRecognizer;  // phone host: swipe up from the bottom edge
     TPMicUplink *_micUplink;
+    UIView *_earCover;
+    CGFloat _earSavedBrightness;
     UIButton *_micButton;
     BOOL _phoneHost;                                     // a phone through the TracePort gateway
     UILabel *_phoneToast;                                // phone host: what an action or touch came to
@@ -1040,6 +1191,8 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
             }
             if (self->_micUplink == nil) {
                 self->_micUplink = [[TPMicUplink alloc] init];
+                __weak typeof(self) weakSelf = self;
+                self->_micUplink.onEar = ^(BOOL atEar) { [weakSelf coverForEar:atEar]; };
             }
             NSString *err = [self->_micUplink startWithHost:self.streamConfig.host];
             if (err != nil) {
@@ -1048,6 +1201,36 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
             [self updateMicButton];
         });
     }];
+}
+
+/// At the ear: a black sheet over everything that takes every touch, and the backlight down, the
+/// way the screen goes dark in a phone call. Away: as it was.
+- (void)coverForEar:(BOOL)atEar {
+    if (atEar) {
+        if (_earCover != nil) return;
+        UIView *host = self.view.window ?: self.view;
+        _earCover = [[UIView alloc] initWithFrame:host.bounds];
+        _earCover.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        _earCover.backgroundColor = [UIColor blackColor];
+        _earCover.userInteractionEnabled = YES;
+        _earCover.exclusiveTouch = YES;
+        // If it ever goes dark when it should not: two taps bring the picture back.
+        UITapGestureRecognizer *out = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(earCoverDoubleTapped)];
+        out.numberOfTapsRequired = 2;
+        [_earCover addGestureRecognizer:out];
+        [host addSubview:_earCover];
+        _earSavedBrightness = UIScreen.mainScreen.brightness;
+        UIScreen.mainScreen.brightness = 0;
+    } else {
+        if (_earCover == nil) return;
+        [_earCover removeFromSuperview];
+        _earCover = nil;
+        UIScreen.mainScreen.brightness = _earSavedBrightness;
+    }
+}
+
+- (void)earCoverDoubleTapped {
+    [_micUplink leaveEar];
 }
 
 - (void)showMicError:(NSString *)message {
