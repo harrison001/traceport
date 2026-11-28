@@ -28,19 +28,29 @@
 #if !TARGET_OS_TV
 // Sends this phone's microphone to the host, where TracePort's gateway feeds it into the remote
 // phone's call as its microphone (tools/bthid/mic_rx.py). Moonlight's protocol has no microphone
-// channel, so this is a separate UDP stream to port 48110: 'TPM1' + seq (u32 LE) + flags (u32 LE,
+// channel, so this is a separate UDP stream to the host's https port + 26 (48110 for a gateway's
+// first phone; each further phone on the same gateway has its own Sunshine ports and its own mic
+// port): 'TPM1' + seq (u32 LE) + flags (u32 LE,
 // 0 = s16le mono 16 kHz) + 20 ms of audio. Voice processing gives echo cancellation and noise
 // suppression, which matters because the other party's voice is playing from this phone's speaker.
 @interface TPMicUplink : NSObject
 @property (nonatomic, readonly) BOOL running;
 /// Called on the main queue when the phone goes to the ear or comes away from it.
 @property (nonatomic, copy) void (^onEar)(BOOL atEar);
+/// UDP port on the host; set before starting (default 48110).
+@property (nonatomic) int micPort;
 - (NSString *)startWithHost:(NSString *)host;   // nil on success, otherwise why it failed
 - (void)stop;
 - (void)leaveEar;       // the owner says the phone is not at the ear after all
 @end
 
 static const int kMicPort = 48110;
+static const int kMicPortOffset = 26;       // from the host's https port: 48084 + 26 = 48110
+
+/// The gateway takes this host's microphone on its https port + 26 (tools/tpgw/src/phone.rs).
+static int TPMicPortForHttps(int httpsPort) {
+    return httpsPort > 0 ? httpsPort + kMicPortOffset : kMicPort;
+}
 static const double kMicRate = 16000;
 enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
 
@@ -211,7 +221,8 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     hints.ai_socktype = SOCK_DGRAM;
     hints.ai_family = AF_UNSPEC;
     char port[8];
-    snprintf(port, sizeof(port), "%d", kMicPort);
+    int micPort = _micPort > 0 ? _micPort : kMicPort;
+    snprintf(port, sizeof(port), "%d", micPort);
     if (getaddrinfo(bare.UTF8String, port, &hints, &res) != 0 || res == NULL) {
         return [NSString stringWithFormat:@"Can't resolve %@", bare];
     }
@@ -300,7 +311,7 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     _host = host;
     [self watchRoute];
     [self applyRoute];
-    Log(LOG_I, @"Mic uplink started to %@:%d (%.0f Hz in)", bare, kMicPort, inFormat.sampleRate);
+    Log(LOG_I, @"Mic uplink started to %@:%d (%.0f Hz in)", bare, micPort, inFormat.sampleRate);
     return nil;
 }
 
@@ -1194,6 +1205,7 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
                 __weak typeof(self) weakSelf = self;
                 self->_micUplink.onEar = ^(BOOL atEar) { [weakSelf coverForEar:atEar]; };
             }
+            self->_micUplink.micPort = TPMicPortForHttps(self.streamConfig.httpsPort);
             NSString *err = [self->_micUplink startWithHost:self.streamConfig.host];
             if (err != nil) {
                 [self showMicError:err];
