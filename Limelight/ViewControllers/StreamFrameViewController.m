@@ -28,9 +28,8 @@
 #if !TARGET_OS_TV
 // Sends this phone's microphone to the host, where TracePort's gateway feeds it into the remote
 // phone's call as its microphone (tools/bthid/mic_rx.py). Moonlight's protocol has no microphone
-// channel, so this is a separate UDP stream to the host's https port + 26 (48110 for a gateway's
-// first phone; each further phone on the same gateway has its own Sunshine ports and its own mic
-// port): 'TPM1' + seq (u32 LE) + flags (u32 LE,
+// channel, so this is a separate UDP stream to port 48110 (or, for a host whose Sunshine ports were
+// moved, its https port + 26: see TPMicPortForHttps): 'TPM1' + seq (u32 LE) + flags (u32 LE,
 // 0 = s16le mono 16 kHz) + 20 ms of audio. Voice processing gives echo cancellation and noise
 // suppression, which matters because the other party's voice is playing from this phone's speaker.
 @interface TPMicUplink : NSObject
@@ -47,9 +46,15 @@
 static const int kMicPort = 48110;
 static const int kMicPortOffset = 26;       // from the host's https port: 48084 + 26 = 48110
 
-/// The gateway takes this host's microphone on its https port + 26 (tools/tpgw/src/phone.rs).
+static const int kDefaultHttpsPort = 47984; // a Sunshine left on its default ports
+
+/// Where the host takes this phone's microphone. A host on Sunshine's default ports (a Mac running
+/// TraceRecorder, which listens on 48110) gets 48110, as always. A host whose ports were moved — each
+/// phone of a gateway that drives several has its own Sunshine — gets its https port + 26
+/// (tools/tpgw/src/phone.rs): 48110 again for a gateway's first phone (48084), 49110 for the next.
 static int TPMicPortForHttps(int httpsPort) {
-    return httpsPort > 0 ? httpsPort + kMicPortOffset : kMicPort;
+    if (httpsPort <= 0 || httpsPort == kDefaultHttpsPort) return kMicPort;
+    return httpsPort + kMicPortOffset;
 }
 static const double kMicRate = 16000;
 enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
