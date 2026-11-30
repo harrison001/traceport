@@ -10,6 +10,7 @@
 #import "SettingsViewController.h"
 #import "TemporarySettings.h"
 #import "DataManager.h"
+#import "PhoneActionClient.h"
 
 #import <VideoToolbox/VideoToolbox.h>
 #import <AVFoundation/AVFoundation.h>
@@ -17,6 +18,8 @@
 @implementation SettingsViewController {
     NSInteger _bitrate;
     NSInteger _lastSelectedResolutionIndex;
+    UISegmentedControl *_phonePromptsSelector;  // TracePort: ask a phone's system prompts here too
+    UILabel *_phonePromptsNote;                 // and the line under it that says what that means
 }
 
 @dynamic overrideUserInterfaceStyle;
@@ -107,6 +110,7 @@ CGSize resolutionTable[RESOLUTION_TABLE_SIZE];
 // we'll update content size here.
 -(void)viewDidLayoutSubviews {
     [self fitControlsToWidth];
+    [self fitPhonePromptsNote];
     CGFloat highestViewY = 0;
     
     // Enumerate the scroll view's subviews looking for the
@@ -300,6 +304,73 @@ BOOL isCustomResolution(CGSize res) {
     [self.bitrateSlider addTarget:self action:@selector(bitrateSliderMoved) forControlEvents:UIControlEventValueChanged];
     [self updateBitrateText];
     [self updateResolutionDisplayViewText];
+    [self addPhonePromptsRow];
+}
+
+/// TracePort: whether a phone's system prompts are also asked here as a dialog while streaming
+/// (PhoneActionClient asksPromptsHere, off by default — the gateway always shows them in the
+/// picture). Built in code rather than in the two storyboards so the iPhone and iPad panes get the
+/// same row: under the lowest row there is, in the look of the Statistics Overlay row.
+- (void)addPhonePromptsRow {
+    CGRect sel = self.statsOverlaySelector.frame;
+    UILabel *model = nil; // the Statistics Overlay title, whose look the new title copies
+    CGFloat bottom = 0;
+    for (UIView *view in self.scrollView.subviews) {
+        if (![view isKindOfClass:[UILabel class]] && ![view isKindOfClass:[UISegmentedControl class]] &&
+            ![view isKindOfClass:[UISlider class]]) {
+            continue;
+        }
+        bottom = MAX(bottom, CGRectGetMaxY(view.frame));
+        if ([view isKindOfClass:[UILabel class]] && CGRectGetMaxY(view.frame) <= sel.origin.y + 1 &&
+            (model == nil || view.frame.origin.y > model.frame.origin.y)) {
+            model = (UILabel *)view;
+        }
+    }
+    if (model == nil || bottom == 0) {
+        return;
+    }
+    CGFloat gap = sel.origin.y - CGRectGetMaxY(model.frame); // title to its control, as above
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(model.frame.origin.x, bottom + 16,
+                                                               model.frame.size.width + 120, model.frame.size.height)];
+    title.text = @"Ask Phone Prompts Here";
+    title.font = model.font;
+    title.textColor = model.textColor;
+    [self.scrollView addSubview:title];
+
+    _phonePromptsSelector = [[UISegmentedControl alloc] initWithItems:@[@"No", @"Yes"]];
+    _phonePromptsSelector.frame = CGRectMake(sel.origin.x, CGRectGetMaxY(title.frame) + gap, sel.size.width, sel.size.height);
+    _phonePromptsSelector.tintColor = self.statsOverlaySelector.tintColor;
+    if (@available(iOS 13.0, *)) {
+        _phonePromptsSelector.selectedSegmentTintColor = self.statsOverlaySelector.selectedSegmentTintColor;
+    }
+    _phonePromptsSelector.selectedSegmentIndex = [PhoneActionClient asksPromptsHere] ? 1 : 0;
+    [_phonePromptsSelector addTarget:self action:@selector(phonePromptsChanged) forControlEvents:UIControlEventValueChanged];
+    [self.scrollView addSubview:_phonePromptsSelector];
+
+    _phonePromptsNote = [[UILabel alloc] initWithFrame:CGRectMake(model.frame.origin.x, CGRectGetMaxY(_phonePromptsSelector.frame) + 6,
+                                                                  sel.size.width - (model.frame.origin.x - sel.origin.x), 40)];
+    _phonePromptsNote.text = @"A phone's system prompts (like “Allow … to use your location?”) always show in the picture. Yes also asks them here as a dialog.";
+    _phonePromptsNote.font = [UIFont systemFontOfSize:13];
+    _phonePromptsNote.textColor = [UIColor colorWithWhite:0.7 alpha:1];
+    _phonePromptsNote.numberOfLines = 0;
+    [self.scrollView addSubview:_phonePromptsNote];
+    [self fitPhonePromptsNote];
+}
+
+/// The note wraps to however many lines its width allows (fitControlsToWidth narrows it on an
+/// upright iPhone); the scroll view's content size is taken from its height afterwards.
+- (void)fitPhonePromptsNote {
+    if (_phonePromptsNote == nil) {
+        return;
+    }
+    CGRect f = _phonePromptsNote.frame;
+    f.size.height = ceil([_phonePromptsNote sizeThatFits:CGSizeMake(f.size.width, CGFLOAT_MAX)].height);
+    _phonePromptsNote.frame = f;
+}
+
+- (void)phonePromptsChanged {
+    [PhoneActionClient setAsksPromptsHere:_phonePromptsSelector.selectedSegmentIndex == 1];
 }
 
 - (void) touchModeChanged {

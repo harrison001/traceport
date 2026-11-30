@@ -428,6 +428,9 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     NSTimer *_phoneCallTimer;                            // every second: is the phone ringing (PhoneCallCenter)
     BOOL _callPollPending;                               // the last call poll has not come back yet
     NSString *_gatewayCallState;                         // idle / ringing / active, from the last call poll
+    UIAlertController *_promptDialog;                    // the phone's system prompt, asked here (gatewayPrompt:)
+    NSNumber *_promptDialogId;                           // the gateway's id for the prompt it shows
+    NSMutableSet<NSNumber *> *_promptsDone;              // prompt ids answered or left from here: not asked again
 #endif
 }
 
@@ -882,6 +885,119 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     }
 }
 
+/// A system prompt on the phone — {id, title, message, buttons} from the call poll, or nil — asked
+/// here as a native dialog.
+///
+/// iOS keeps privacy prompts out of the USB picture: on 2026-11-30 the iPhone 17 put up "Allow
+/// “Weather” to use your location?" and the stream showed only the Weather app, dimmed, with no
+/// dialog on it. Every tap landed on the invisible prompt's backdrop, Home did nothing, and the
+/// phone looked frozen for seven minutes. The gateway now finds such prompts through WebDriverAgent,
+/// shows a screenshot of them in the picture, and reports them here, so they can be answered
+/// either way. A prompt answered on the picture (or that the phone dropped) closes this dialog.
+///
+/// Off unless turned on in Settings (Phone Prompts; the user, 2026-11-30): the picture already
+/// shows the prompt and a tap there answers it, so the dialog is the second way, and a dialog
+/// popping over the stream is in the way when the picture would have done.
+- (void)gatewayPrompt:(id)prompt {
+    if (![PhoneActionClient asksPromptsHere]) {
+        return;
+    }
+    NSDictionary *p = [prompt isKindOfClass:[NSDictionary class]] ? prompt : nil;
+    NSNumber *promptId = [p[@"id"] isKindOfClass:[NSNumber class]] ? p[@"id"] : nil;
+    NSMutableArray<NSString *> *buttons = [NSMutableArray array];
+    for (id b in [p[@"buttons"] isKindOfClass:[NSArray class]] ? p[@"buttons"] : @[]) {
+        if ([b isKindOfClass:[NSString class]] && [(NSString *)b length] > 0) {
+            [buttons addObject:b];
+        }
+    }
+    if (promptId == nil || buttons.count == 0) {
+        p = nil;
+    }
+    // Ours is up for a prompt that has gone or been replaced: answered on the picture, or on the phone
+    if (_promptDialog != nil && (p == nil || ![_promptDialogId isEqualToNumber:promptId])) {
+        UIAlertController *dialog = _promptDialog;
+        _promptDialog = nil;
+        _promptDialogId = nil;
+        if (self.presentedViewController == dialog) {
+            [dialog dismissViewControllerAnimated:YES completion:nil];
+        }
+    }
+    if (p == nil || _promptDialog != nil || [_promptsDone containsObject:promptId]) {
+        return;
+    }
+    // Something else is up (the stream's menu, a connection alert): ask at a later poll instead of
+    // stacking on top of it
+    if (self.presentedViewController != nil || self.view.window == nil) {
+        return;
+    }
+    if (_promptsDone == nil) {
+        _promptsDone = [NSMutableSet set];
+    }
+    NSString *title = [p[@"title"] isKindOfClass:[NSString class]] ? p[@"title"] : @"The phone is asking";
+    NSString *message = [p[@"message"] isKindOfClass:[NSString class]] ? p[@"message"] : nil;
+    UIAlertController *dialog = [UIAlertController alertControllerWithTitle:title
+                                                                    message:message
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+    __weak StreamFrameViewController *weakSelf = self;
+    // The phone's buttons, in its order
+    for (NSString *label in buttons) {
+        [dialog addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [weakSelf pressPromptButton:label promptId:promptId];
+        }]];
+    }
+    // Closes only this dialog: the prompt stays on the phone, and in the picture
+    [dialog addAction:[UIAlertAction actionWithTitle:@"Leave it" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        strongSelf->_promptDialog = nil;
+        strongSelf->_promptDialogId = nil;
+        [strongSelf->_promptsDone addObject:promptId];
+    }]];
+    _promptDialog = dialog;
+    _promptDialogId = promptId;
+    [self presentViewController:dialog animated:YES completion:nil];
+}
+
+- (void)pressPromptButton:(NSString *)label promptId:(NSNumber *)promptId {
+    _promptDialog = nil;
+    _promptDialogId = nil;
+    // Not asked again while the press is on its way (the next polls still see the prompt)
+    [_promptsDone addObject:promptId];
+    __weak StreamFrameViewController *weakSelf = self;
+    [_phoneClient answerPrompt:promptId button:label completion:^(NSDictionary *result) {
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        if (result != nil && [result[@"ok"] boolValue]) {
+            [strongSelf showPhoneToast:[@"✓ " stringByAppendingString:label] ok:YES];
+            return;
+        }
+        NSString *why = [result[@"error"] isKindOfClass:[NSString class]] ? result[@"error"]
+                      : (result == nil ? @"The answer did not reach the gateway" : @"The gateway could not press it");
+        [strongSelf showPhoneToast:[@"✗ " stringByAppendingString:why] ok:NO];
+        // still there: ask again at the next poll
+        [strongSelf->_promptsDone removeObject:promptId];
+    }];
+}
+
+/// The phone's prompt dialog gives way to anything else this view presents: a dropped connection's
+/// alert must not be lost behind it, since its OK is what leaves the stream.
+- (void)presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
+    UIAlertController *dialog = _promptDialog;
+    if (dialog != nil && viewControllerToPresent != dialog && self.presentedViewController == dialog) {
+        _promptDialog = nil;
+        _promptDialogId = nil;
+        [dialog dismissViewControllerAnimated:NO completion:^{
+            [super presentViewController:viewControllerToPresent animated:flag completion:completion];
+        }];
+        return;
+    }
+    [super presentViewController:viewControllerToPresent animated:flag completion:completion];
+}
+
 - (void)gatewayTouchesAvailable:(BOOL)available {
     if (available == _gatewayTouches) {
         return;
@@ -938,6 +1054,9 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
                 again->_callPollPending = NO;
                 if (call != nil && [call[@"state"] isKindOfClass:[NSString class]]) {
                     again->_gatewayCallState = call[@"state"];
+                }
+                if (call != nil) {
+                    [again gatewayPrompt:call[@"prompt"]];
                 }
             }
             if (call != nil) {

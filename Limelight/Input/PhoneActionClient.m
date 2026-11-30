@@ -115,6 +115,18 @@ static NSString *CallAppName(NSDictionary *call);
     return [d isKindOfClass:[NSDictionary class]] ? d : @{};
 }
 
+// In the defaults like Sound and the mic button, not in the Core Data settings: one flag that only
+// TracePort has is not worth a model migration
+static NSString *const askPromptsKey = @"askPhonePrompts";
+
++ (BOOL)asksPromptsHere {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:askPromptsKey];
+}
+
++ (void)setAsksPromptsHere:(BOOL)on {
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:askPromptsKey];
+}
+
 /// Remember this gateway for calls between streams.
 - (void)remember {
     if (_serverCert == nil) {
@@ -210,6 +222,18 @@ static NSString *CallAppName(NSDictionary *call);
     request.timeoutInterval = 8.0;
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     request.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"action": action, @"id": callId} options:0 error:nil];
+    [self send:request completion:completion];
+}
+
+- (void)answerPrompt:(NSNumber *)promptId button:(NSString *)button completion:(void (^)(NSDictionary *_Nullable))completion {
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+                                    [NSURL URLWithString:[_base stringByAppendingString:@"/phone/prompt"]]];
+    request.HTTPMethod = @"POST";
+    // the gateway presses the button through WebDriverAgent and then looks whether the prompt went
+    // away, which takes a few seconds on its own
+    request.timeoutInterval = 15.0;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"id": promptId, @"button": button} options:0 error:nil];
     [self send:request completion:completion];
 }
 

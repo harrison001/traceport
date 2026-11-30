@@ -56,6 +56,13 @@ extern NSString *_Nullable TracePortPendingCallHost;
 /// unreachable, else {ok, error?}.
 - (void)callAction:(NSString *)action callId:(NSString *)callId completion:(void (^)(NSDictionary *_Nullable result))completion;
 
+/// Answers a system prompt the phone is showing — the `prompt` that /phone/call and /phone/status
+/// carry: {id, title, message, buttons}. `button` is one of its button labels, exactly as given;
+/// `promptId` is that prompt's id, so a press meant for one prompt never lands on the next. The
+/// gateway presses it on the phone and checks the prompt went away. Main queue; {ok, error?},
+/// nil when unreachable.
+- (void)answerPrompt:(NSNumber *)promptId button:(NSString *)button completion:(void (^)(NSDictionary *_Nullable result))completion;
+
 /// Performs an action by name (home, apps, cc, notif, search, lock, shot, kill, back, swipeleft,
 /// swiperight). Called back on the main queue: `result` is the gateway's answer — "ok", "label",
 /// "error" — or nil when the gateway could not be reached at all, in which case the caller falls
@@ -102,6 +109,13 @@ extern NSString *_Nullable TracePortPendingCallHost;
 
 /// Must be called when done: the session holds this object until then.
 - (void)invalidate;
+
+/// Whether a system prompt on the phone ("Allow … to use your location?") is also asked here as a
+/// dialog while streaming (Settings → Phone Prompts; off unless turned on). The gateway always
+/// shows such a prompt in the picture, where it can be tapped like anything else; the dialog is a
+/// second way to answer it.
++ (BOOL)asksPromptsHere;
++ (void)setAsksPromptsHere:(BOOL)on;
 
 @end
 
