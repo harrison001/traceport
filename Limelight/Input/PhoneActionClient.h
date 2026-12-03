@@ -78,6 +78,9 @@ extern NSString *_Nullable TracePortPendingCallHost;
 /// What the gateway can do right now: "wda" (whether the swipe-only actions will work) and
 /// "wda_only" (which those are), "touch" (whether it takes real touches at all). nil when
 /// unreachable. Main queue.
+/// The USB capture's mode (gateway bridge/capmode.rs): "display" shows the phone's real status bar,
+/// "recorder" (the default) keeps every app working. {"mode": …} or nil.
+- (void)setCaptureMode:(NSString *)mode completion:(void (^)(NSDictionary *_Nullable result))completion;
 - (void)fetchStatus:(void (^)(NSDictionary *_Nullable status))completion;
 
 /// Where the phone's focused text field is: {x, y, w, h, source: "caret"} as fractions of the

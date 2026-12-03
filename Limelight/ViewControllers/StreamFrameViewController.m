@@ -428,6 +428,7 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     NSTimer *_phoneCallTimer;                            // every second: is the phone ringing (PhoneCallCenter)
     BOOL _callPollPending;                               // the last call poll has not come back yet
     NSString *_gatewayCallState;                         // idle / ringing / active, from the last call poll
+    NSString *_captureMode;                              // "recorder" / "display", from the last status poll
     UIAlertController *_promptDialog;                    // the phone's system prompt, asked here (gatewayPrompt:)
     NSNumber *_promptDialogId;                           // the gateway's id for the prompt it shows
     NSMutableSet<NSNumber *> *_promptsDone;              // prompt ids answered or left from here: not asked again
@@ -790,6 +791,10 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
         [self toggleRealTouch];
         return;
     }
+    if ([action isEqualToString:@"statusbar"]) {
+        [self toggleRealStatusBar];
+        return;
+    }
     __weak StreamFrameViewController *weakSelf = self;
     [_phoneClient perform:action completion:^(NSDictionary *result) {
         StreamFrameViewController *strongSelf = weakSelf;
@@ -811,6 +816,49 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
             [strongSelf showPhoneToast:[NSString stringWithFormat:@"✗ %@  %@", label, why] ok:NO];
             [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeError];
         }
+    }];
+}
+
+/// The phone's real status bar, or the capture that keeps every app working (gateway capmode.rs,
+/// 2026-12-03). The gateway's USB capture tells the phone it is a QuickTime recording: apps cannot
+/// use it as a second screen, but the status bar shows demo values (9:41, full battery). Turning
+/// that off shows the real ones, and lets apps such as YouTube Studio move onto the capture (a
+/// black screen here) and stops the system video player. So it is asked first, and the gateway
+/// turns it back by itself when this stream ends.
+- (void)toggleRealStatusBar {
+    if (_phoneClient == nil) {
+        return;
+    }
+    if ([_captureMode isEqualToString:@"display"]) {
+        [self setCaptureMode:@"recorder"];
+        return;
+    }
+    UIAlertController *ask = [UIAlertController alertControllerWithTitle:@"Show the real status bar?"
+                                                                 message:@"Time and battery become real. Meanwhile some apps (YouTube Studio) may show a black screen and system video may not play. Tap Bar again to go back; it goes back by itself when you disconnect."
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+    __weak StreamFrameViewController *weakSelf = self;
+    [ask addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [ask addAction:[UIAlertAction actionWithTitle:@"Show" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [weakSelf setCaptureMode:@"display"];
+    }]];
+    [self presentViewController:ask animated:YES completion:nil];
+}
+
+- (void)setCaptureMode:(NSString *)mode {
+    __weak StreamFrameViewController *weakSelf = self;
+    [_phoneClient setCaptureMode:mode completion:^(NSDictionary *result) {
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        NSString *now = [result[@"mode"] isKindOfClass:[NSString class]] ? result[@"mode"] : nil;
+        if (now == nil) {
+            NSString *why = [result[@"error"] isKindOfClass:[NSString class]] ? result[@"error"] : @"the gateway did not answer";
+            [strongSelf showPhoneToast:[@"✗ Status bar  " stringByAppendingString:why] ok:NO];
+            return;
+        }
+        strongSelf->_captureMode = now;
+        [strongSelf showPhoneToast:[now isEqualToString:@"display"] ? @"✓ Real status bar" : @"✓ Every app works (status bar shows 9:41)" ok:YES];
     }];
 }
 
@@ -1028,6 +1076,10 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
             StreamFrameViewController *again = weakSelf;
             if (again == nil || status == nil) {
                 return;
+            }
+            NSDictionary *capture = [status[@"capture"] isKindOfClass:[NSDictionary class]] ? status[@"capture"] : nil;
+            if ([capture[@"mode"] isKindOfClass:[NSString class]]) {
+                again->_captureMode = capture[@"mode"];
             }
             BOOL wda = [status[@"wda"] boolValue];
             [again gatewayTouchesAvailable:wda && [status[@"touch"] boolValue]];

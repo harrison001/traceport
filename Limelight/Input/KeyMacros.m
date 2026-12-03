@@ -219,7 +219,7 @@ static NSString *KeyHiddenDefaultsKey(NSString *profileKey) {
         NSDictionary<NSString *, KeyItem *> *phone = [self phoneItemsByLabel];
         return @[
             [KeyGroup groupWithItems:@[phone[@"Home"], phone[@"Apps"], phone[@"Back"], phone[@"Close"]]],
-            [KeyGroup groupWithItems:@[phone[@"CC"], phone[@"Alerts"], phone[@"Search"], phone[@"Touch"]]],
+            [KeyGroup groupWithItems:@[phone[@"CC"], phone[@"Alerts"], phone[@"Search"], phone[@"Touch"], phone[@"Bar"]]],
             [KeyGroup groupWithItems:@[
                 [[KeyItem macro:@"⌘C" code:0x43 flags:cmd] explained:@"Copy"],
                 [[KeyItem macro:@"⌘V" code:0x56 flags:cmd] explained:@"Paste"],
@@ -398,6 +398,8 @@ static NSString *KeyHiddenDefaultsKey(NSString *profileKey) {
         act(@"▶︎", @"swipeleft", 0x85, @"Next page"),
         // Not the phone's: this device's switch between real touch and steering the pointer
         act(@"Touch", @"touchmode", 0, @"Real touch or pointer"),
+        // The gateway's capture: the phone's real status bar, or every app working (capmode.rs)
+        act(@"Bar", @"statusbar", 0, @"Real status bar (time, battery) on or off"),
     ];
     NSMutableDictionary<NSString *, KeyItem *> *byLabel = [NSMutableDictionary dictionary];
     for (KeyItem *item in items) {
@@ -415,7 +417,7 @@ static NSString *KeyHiddenDefaultsKey(NSString *profileKey) {
         NSDictionary<NSString *, KeyItem *> *phone = [self phoneItemsByLabel];
         NSMutableArray<KeyItem *> *items = [NSMutableArray array];
         for (NSString *label in @[@"Home", @"Apps", @"Back", @"Close", @"CC", @"Alerts", @"Search",
-                                  @"Lock", @"Shot", @"◀︎", @"▶︎", @"Touch"]) {
+                                  @"Lock", @"Shot", @"◀︎", @"▶︎", @"Touch", @"Bar"]) {
             [items addObject:phone[label]];
         }
         return [KeyGroup groupNamed:@"iPhone" items:items];

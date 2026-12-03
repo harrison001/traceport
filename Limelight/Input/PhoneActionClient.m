@@ -278,6 +278,16 @@ static NSString *const askPromptsKey = @"askPhonePrompts";
     [self send:request completion:completion];
 }
 
+- (void)setCaptureMode:(NSString *)mode completion:(void (^)(NSDictionary *_Nullable))completion {
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+                                    [NSURL URLWithString:[_base stringByAppendingString:@"/phone/capture"]]];
+    request.HTTPMethod = @"POST";
+    request.timeoutInterval = 8.0;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"mode": mode} options:0 error:nil];
+    [self send:request completion:completion];
+}
+
 - (void)fetchStatus:(void (^)(NSDictionary *_Nullable))completion {
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
                                     [NSURL URLWithString:[_base stringByAppendingString:@"/phone/status"]]];
