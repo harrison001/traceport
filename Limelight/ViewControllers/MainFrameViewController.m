@@ -396,7 +396,17 @@ static NSMutableSet* hostList;
     [self disableUpButton];
     
     [self.collectionView reloadData];
+    [self showHostList];
+}
+
+/// The host list goes inside the app grid (self.view is the collection view), which then must not
+/// scroll: dragged sideways or down, it took the whole host list with it (2026-12-03).
+- (void)showHostList {
+#if !TARGET_OS_TV
+    self.collectionView.scrollEnabled = NO;
+#endif
     [self.view addSubview:hostScrollView];
+    [self.view setNeedsLayout];
 }
 
 - (void) receivedAssetForApp:(TemporaryApp*)app {
@@ -1151,6 +1161,13 @@ static NSMutableSet* hostList;
         if (self.view.safeAreaInsets.left >= 20 || self.view.safeAreaInsets.right >= 20) {
             view.contentInset = UIEdgeInsetsMake(0, 20, 0, 20);
         }
+        // and taken back upright: left on, it pushed the host column 20 pt to one side and let
+        // it be dragged sideways after every wide stream (2026-12-03)
+        else if (view.contentInset.left != 0 || view.contentInset.right != 0) {
+            UIEdgeInsets inset = view.contentInset;
+            inset.left = inset.right = 0;
+            view.contentInset = inset;
+        }
     }
 }
 
@@ -1180,14 +1197,37 @@ static NSMutableSet* hostList;
     if (hostScrollView == nil) {
         return;
     }
+#if !TARGET_OS_TV
+    // The host list lives inside the app grid (self.view is the collection view): while it shows,
+    // the grid must stand still at its resting place, or the hosts move with it.
+    if (hostScrollView.superview != nil) {
+        UIEdgeInsets adj = self.collectionView.adjustedContentInset;
+        CGPoint rest = CGPointMake(-adj.left, -adj.top);
+        if (!CGPointEqualToPoint(self.collectionView.contentOffset, rest)) {
+            self.collectionView.contentOffset = rest;
+        }
+    }
+#endif
     UINavigationBar* bar = self.navigationController.navigationBar;
-    CGFloat top = bar.frame.origin.y + bar.frame.size.height;
-    // Upright, the hosts are a column: the scroll view takes the rest of the screen
-    CGFloat height = [self hostsInColumn] ? self.view.frame.size.height - top : self.view.frame.size.height / 2;
-    CGRect frame = CGRectMake(0, top, self.view.frame.size.width, height);
+    CGRect frame;
+    if ([self hostsInColumn]) {
+        // Upright, the hosts are a column taking the rest of the screen, right under the bar. In
+        // the grid's own coordinates: the bar's bottom in the window's put the column a bar's
+        // height lower, behind an empty band where scrolled hosts were cut off mid-screen.
+        CGRect visible = self.view.bounds;
+        CGFloat top = MAX(CGRectGetMaxY([bar convertRect:bar.bounds toView:self.view]),
+                          CGRectGetMinY(visible) + self.view.safeAreaInsets.top);
+        frame = CGRectMake(CGRectGetMinX(visible), top, visible.size.width, CGRectGetMaxY(visible) - top);
+    } else {
+        CGFloat top = bar.frame.origin.y + bar.frame.size.height;
+        frame = CGRectMake(0, top, self.view.frame.size.width, self.view.frame.size.height / 2);
+    }
     if (!CGRectEqualToRect(hostScrollView.frame, frame)) {
+        BOOL resized = !CGSizeEqualToSize(hostScrollView.frame.size, frame.size);
         hostScrollView.frame = frame;
-        [self updateHosts];
+        if (resized) {
+            [self updateHosts];
+        }
     }
 }
 
@@ -1274,7 +1314,7 @@ static NSMutableSet* hostList;
     }
     else {
         [self updateTitle];
-        [self.view addSubview:hostScrollView];
+        [self showHostList];
     }
 }
 
@@ -1596,7 +1636,29 @@ static NSMutableSet* hostList;
         y += v.frame.size.height + gap;
         [hostScrollView addSubview:v];
     }
+    // A column scrolls up and down only: no side insets (a wide screen's, adjustScrollViewForSafeArea)
+    UIEdgeInsets inset = hostScrollView.contentInset;
+    if (inset.left != 0 || inset.right != 0) {
+        inset.left = inset.right = 0;
+        hostScrollView.contentInset = inset;
+    }
     [hostScrollView setContentSize:CGSizeMake(hostScrollView.frame.size.width, y)];
+    [self keepHostScrollInside];
+}
+
+/// UIScrollView leaves contentOffset where it was when the content changes shape: a row scrolled
+/// sideways turned into a column that stood off to one side (and a column scrolled down into a row
+/// above the screen). Bring it back inside the content.
+- (void)keepHostScrollInside {
+    UIEdgeInsets in = hostScrollView.adjustedContentInset;
+    CGSize content = hostScrollView.contentSize, box = hostScrollView.bounds.size;
+    CGPoint o = hostScrollView.contentOffset;
+    CGFloat minX = -in.left, maxX = MAX(minX, content.width + in.right - box.width);
+    CGFloat minY = -in.top, maxY = MAX(minY, content.height + in.bottom - box.height);
+    CGPoint inside = CGPointMake(MIN(MAX(o.x, minX), maxX), MIN(MAX(o.y, minY), maxY));
+    if (!CGPointEqualToPoint(inside, o)) {
+        hostScrollView.contentOffset = inside;
+    }
 }
 
 - (void)updateHosts {
@@ -1638,6 +1700,7 @@ static NSMutableSet* hostList;
     
     [hostScrollView addSubview:addComp];
     [hostScrollView setContentSize:CGSizeMake(prevEdge + addComp.frame.size.width, hostScrollView.frame.size.height)];
+    [self keepHostScrollInside];
 }
 
 - (float) getCompViewX:(UIComputerView*)comp addComp:(UIComputerView*)addComp prevEdge:(float)prevEdge {
@@ -1723,6 +1786,9 @@ static NSMutableSet* hostList;
     }
     
     [hostScrollView removeFromSuperview];
+#if !TARGET_OS_TV
+    self.collectionView.scrollEnabled = YES;
+#endif
     [self.collectionView reloadData];
 }
 
