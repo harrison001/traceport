@@ -79,6 +79,73 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     double _gx, _gy, _gz;
     int _earVotes;
     int _motionTicks;
+    BOOL _wanted;               // turned on and not turned off since, whatever the engine is doing
+    NSTimer *_aliveTimer;
+    uint32_t _aliveSeq;
+    int _quietTicks;            // seconds without a packet
+    int _nextTry;               // the quiet second at which the microphone is started again
+    int _tries;
+}
+
+@synthesize running = _running;     // the engine is up; the getter below answers for the owner
+
+/// On is what the owner asked for. Between an interruption and the restart that follows it the
+/// engine is down and the microphone is still "on": the button must not say otherwise.
+- (BOOL)running {
+    return _running || _wanted;
+}
+
+// **The microphone comes back by itself.** While it is on, the engine hands over a buffer every
+// 10 ms, speech or silence, so packets leave fifty times a second. When they stop, something took
+// the audio away, and nothing puts it back: iOS stops the engine for an interruption and leaves the
+// restart to the app. On 2026-12-13 two calls lost the microphone that way — a ring on this device
+// at 22:44:58, six seconds into the call (the far end heard nothing for the remaining 91 s), and a
+// call-back noted in Recents at 22:59:37 (one whose "interruption ended" never came) — and the
+// button went on showing it as on both times.
+//
+// So once a second: no packet for two seconds → take the audio session back and build the engine
+// again; if that cannot be done yet (another call really has the audio), try again at 4, 8, 16 s
+// and then every 15 s. An interruption's end tries at once.
+- (void)watchPackets {
+    [_aliveTimer invalidate];
+    _aliveSeq = _seq;
+    _quietTicks = 0; _nextTry = 2; _tries = 0;
+    __weak TPMicUplink *weakSelf = self;
+    _aliveTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+        TPMicUplink *me = weakSelf;
+        if (me == nil || !me->_wanted) { [t invalidate]; return; }
+        uint32_t seq = me->_seq;
+        if (me->_running && seq != me->_aliveSeq) {
+            me->_aliveSeq = seq;
+            me->_quietTicks = 0; me->_nextTry = 2; me->_tries = 0;
+            return;
+        }
+        if (++me->_quietTicks >= me->_nextTry) [me comeBack:@"no packet left"];
+    }];
+}
+
+- (void)comeBack:(NSString *)why {
+    if (!_wanted || _restarting) return;
+    _nextTry = MAX(_quietTicks, 1) + MIN(MAX(_quietTicks, 2), 15);
+    BOOL first = _tries++ == 0;
+    NSError *err = nil;
+    if (![[AVAudioSession sharedInstance] setActive:YES error:&err]) {
+        if (first) Log(LOG_W, @"Mic uplink: quiet for %d s (%@) and the audio session cannot be taken back yet (%@); trying again", _quietTicks, why, err.localizedDescription);
+        return;
+    }
+    NSString *host = _host;
+    uint32_t seq = _seq;
+    _restarting = YES;
+    [self stop];
+    NSString *failed = [self startWithHost:host];
+    _restarting = NO;
+    _seq = seq;                              // the receiver follows sequence numbers; do not rewind
+    _aliveSeq = seq;
+    if (failed == nil) {
+        Log(LOG_I, @"Mic uplink: quiet for %d s (%@); started again", _quietTicks, why);
+    } else if (first) {
+        Log(LOG_W, @"Mic uplink: quiet for %d s (%@) and starting it again failed (%@); trying again", _quietTicks, why, failed);
+    }
 }
 
 // **Speaker on the table, earpiece at the ear.** While the microphone is on, lifting the phone to
@@ -170,6 +237,17 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
             }
         }];
     }
+    // An interruption stops the engine; its end is the moment to start again (watchPackets has why).
+    [_observers addObject:[nc addObserverForName:AVAudioSessionInterruptionNotification object:nil
+                                           queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
+        TPMicUplink *me = weakSelf;
+        if (me == nil || [n.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] != AVAudioSessionInterruptionTypeEnded) return;
+        // after the stream's own handler has started its engine again on this same notification
+        dispatch_async(dispatch_get_main_queue(), ^{
+            TPMicUplink *again = weakSelf;
+            if (again != nil && !again->_engine.isRunning) [again comeBack:@"an interruption ended"];
+        });
+    }]];
     // iOS drops the override when the route changes under it (headphones pulled out, a call ending).
     [_observers addObject:[nc addObserverForName:AVAudioSessionRouteChangeNotification object:nil
                                            queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
@@ -316,6 +394,10 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     _host = host;
     [self watchRoute];
     [self applyRoute];
+    if (!_restarting) {
+        _wanted = YES;
+        [self watchPackets];
+    }
     Log(LOG_I, @"Mic uplink started to %@:%d (%.0f Hz in)", bare, micPort, inFormat.sampleRate);
     return nil;
 }
@@ -352,6 +434,13 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
 
 - (void)stop {
     [self unwatchRoute];
+    // turned off while the engine was down after an interruption: the session is still to put back
+    BOOL turnedOff = _running || (_wanted && !_restarting);
+    if (!_restarting) {
+        _wanted = NO;
+        [_aliveTimer invalidate];
+        _aliveTimer = nil;
+    }
     if (_atEar && !_restarting) { _atEar = NO; if (self.onEar) self.onEar(NO); }
     if (_engine != nil) {
         [_engine stop];
@@ -366,7 +455,7 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
         close(_sock);
     }
     _sock = -1;
-    if (_running) {
+    if (turnedOff) {
         // Back to what Connection.m set up for stream audio.
         [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
                                          withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
@@ -381,6 +470,20 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
 #import <AVFoundation/AVDisplayCriteria.h>
 #import <AVKit/AVDisplayManager.h>
 #import <AVKit/UIWindow.h>
+#endif
+
+#if !TARGET_OS_TV
+/// The microphone button takes touches a little beyond its edge: a finger aimed at a round button
+/// in the corner of a moving picture lands beside it as often as on it, and a touch beside it is a
+/// tap on the phone at home instead.
+@interface TPMicButton : UIButton
+@end
+
+@implementation TPMicButton
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    return CGRectContainsPoint(CGRectInset(self.bounds, -14, -14), point);
+}
+@end
 #endif
 
 @interface AVDisplayCriteria()
@@ -416,6 +519,13 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     UIView *_earCover;
     CGFloat _earSavedBrightness;
     UIButton *_micButton;
+    BOOL _micBusy;                                       // being turned on or off right now
+    CFTimeInterval _micSettledAt;                        // when that last finished
+    BOOL _callActive;                                    // a call is in progress on the phone (followCall)
+    BOOL _micForCall;                                    // the microphone is on for that call
+    BOOL _micOffForThisCall;                             // turned off by hand during it: stays off
+    int _callIdlePolls;
+    CFTimeInterval _micCallTriedAt;
     BOOL _phoneHost;                                     // a phone through the TracePort gateway
     UILabel *_phoneToast;                                // phone host: what an action or touch came to
     NSUInteger _phoneToastGeneration;
@@ -1106,6 +1216,7 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
                 again->_callPollPending = NO;
                 if (call != nil && [call[@"state"] isKindOfClass:[NSString class]]) {
                     again->_gatewayCallState = call[@"state"];
+                    [again followCall];
                 }
                 if (call != nil) {
                     [again gatewayPrompt:call[@"prompt"]];
@@ -1334,18 +1445,54 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
 #if !TARGET_OS_TV
 - (void)showMicButton {
     if (_micButton != nil) return;
-    _micButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    CGFloat size = 44;
-    CGFloat top = self.view.safeAreaInsets.top + 8;
-    _micButton.frame = CGRectMake(self.view.bounds.size.width - size - 12, top, size, size);
-    _micButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
-    _micButton.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    _micButton = [TPMicButton buttonWithType:UIButtonTypeCustom];
+    CGFloat size = 52;
+    _micButton.bounds = CGRectMake(0, 0, size, size);
     _micButton.layer.cornerRadius = size / 2;
+    _micButton.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+    _micButton.layer.borderWidth = 1;
     _micButton.accessibilityLabel = @"Microphone";
     [_micButton addTarget:self action:@selector(micButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    // Dragged to where the thumb is; it stays there (per orientation of the picture it would be
+    // one more thing to get wrong: one place, as a fraction of the view).
+    [_micButton addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(micButtonDragged:)]];
     [self updateMicButton];
     _micButton.hidden = ![Connection isMicButtonShown];
     [self.view addSubview:_micButton];
+    [self placeMicButton];
+}
+
+/// Where the button sits: where it was last dragged to, else the top right corner. Kept inside
+/// the safe area whatever the view's size has become.
+- (void)placeMicButton {
+    if (_micButton == nil) return;
+    CGRect area = UIEdgeInsetsInsetRect(self.view.bounds, self.view.safeAreaInsets);
+    CGFloat half = _micButton.bounds.size.width / 2 + 8;
+    area = CGRectInset(area, half, half);
+    if (area.size.width <= 0 || area.size.height <= 0) return;
+    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:@"micButtonPlace"];
+    CGPoint c = CGPointMake(CGRectGetMaxX(area) - 4, CGRectGetMinY(area));
+    if (saved.count == 2) {
+        c = CGPointMake(self.view.bounds.size.width * [saved[0] doubleValue], self.view.bounds.size.height * [saved[1] doubleValue]);
+    }
+    c.x = MIN(MAX(c.x, CGRectGetMinX(area)), CGRectGetMaxX(area));
+    c.y = MIN(MAX(c.y, CGRectGetMinY(area)), CGRectGetMaxY(area));
+    _micButton.center = c;
+}
+
+- (void)micButtonDragged:(UIPanGestureRecognizer *)pan {
+    CGPoint by = [pan translationInView:self.view];
+    [pan setTranslation:CGPointZero inView:self.view];
+    CGSize view = self.view.bounds.size;
+    if (view.width <= 0 || view.height <= 0) return;
+    CGPoint c = CGPointMake(_micButton.center.x + by.x, _micButton.center.y + by.y);
+    [[NSUserDefaults standardUserDefaults] setObject:@[@(c.x / view.width), @(c.y / view.height)] forKey:@"micButtonPlace"];
+    [self placeMicButton];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self placeMicButton];
 }
 
 /// Shown or hidden from the key bar's menu. Only the button: the microphone keeps doing whatever
@@ -1358,37 +1505,117 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
     _micButton.hidden = ![Connection isMicButtonShown];
 }
 
+/// On: a white microphone on red, which reads as "live" at a glance over any picture. Off: struck
+/// through on a dark disc. Being turned on: red already, paler — the touch has been taken.
 - (void)updateMicButton {
     BOOL on = _micUplink.running;
-    [_micButton setImage:[UIImage systemImageNamed:on ? @"mic.fill" : @"mic.slash.fill"] forState:UIControlStateNormal];
-    _micButton.tintColor = on ? [UIColor systemRedColor] : [UIColor whiteColor];
+    BOOL comingOn = _micBusy && !on;
+    UIImageSymbolConfiguration *shape = [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold];
+    [_micButton setImage:[UIImage systemImageNamed:(on || comingOn) ? @"mic.fill" : @"mic.slash.fill" withConfiguration:shape]
+                forState:UIControlStateNormal];
+    _micButton.tintColor = [UIColor whiteColor];
+    _micButton.backgroundColor = on ? [UIColor systemRedColor]
+                               : comingOn ? [[UIColor systemRedColor] colorWithAlphaComponent:0.55]
+                               : [UIColor colorWithWhite:0 alpha:0.55];
+    _micButton.accessibilityValue = on ? @"On" : @"Off";
 }
 
+/// One touch, one change. Turning the microphone on takes about half a second (the audio session
+/// changes category and the engine starts), on the main thread, and the button used to change
+/// only when that was done: a second tap made meanwhile was delivered afterwards and turned it off
+/// again. On 2026-12-13 that undid two of four tries (on 22:44:27.0, off 22:44:27.6; on 23:00:30.5,
+/// off 23:00:31.0). Now the button changes at the touch, and touches while it is busy or in the
+/// 0.7 s after are dropped.
 - (void)micButtonTapped {
-    if (_micUplink.running) {
+    if (_micBusy || CACurrentMediaTime() - _micSettledAt < 0.7) return;
+    BOOL on = !_micUplink.running;
+    // off by hand during a call stays off for that call; on by hand during one is for that call
+    _micOffForThisCall = !on && _callActive;
+    _micForCall = on && _callActive;
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    [self setMic:on quietly:NO];
+}
+
+/// `quietly`: not asked for by a touch (followCall), so a failure is logged, not put in a dialog.
+- (void)setMic:(BOOL)on quietly:(BOOL)quietly {
+    if (_micBusy || on == _micUplink.running) return;
+    _micBusy = YES;
+    [self updateMicButton];
+    if (!on) {
         [_micUplink stop];
-        [self updateMicButton];
+        [self micSettled];
         return;
     }
     [[AVAudioSession sharedInstance] requestRecordPermission:^(BOOL granted) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *err = nil;
             if (!granted) {
-                [self showMicError:@"Microphone access is off. Turn it on in Settings > TracePort."];
-                return;
+                err = @"Microphone access is off. Turn it on in Settings > TracePort.";
+            } else {
+                if (self->_micUplink == nil) {
+                    self->_micUplink = [[TPMicUplink alloc] init];
+                    __weak typeof(self) weakSelf = self;
+                    self->_micUplink.onEar = ^(BOOL atEar) { [weakSelf coverForEar:atEar]; };
+                }
+                self->_micUplink.micPort = TPMicPortForHttps(self.streamConfig.httpsPort);
+                err = [self->_micUplink startWithHost:self.streamConfig.host];
             }
-            if (self->_micUplink == nil) {
-                self->_micUplink = [[TPMicUplink alloc] init];
-                __weak typeof(self) weakSelf = self;
-                self->_micUplink.onEar = ^(BOOL atEar) { [weakSelf coverForEar:atEar]; };
-            }
-            self->_micUplink.micPort = TPMicPortForHttps(self.streamConfig.httpsPort);
-            NSString *err = [self->_micUplink startWithHost:self.streamConfig.host];
-            if (err != nil) {
+            if (err != nil && quietly) {
+                Log(LOG_W, @"Mic uplink: not turned on for the call: %@", err);
+            } else if (err != nil) {
                 [self showMicError:err];
             }
-            [self updateMicButton];
+            [self micSettled];
         });
     }];
+}
+
+- (void)micSettled {
+    _micBusy = NO;
+    _micSettledAt = CACurrentMediaTime();
+    [self updateMicButton];
+}
+
+/// **The microphone follows the call.** A call in progress on the phone at home (answered from
+/// TracePort, answered or dialled on the phone's own screen through the stream, or already under
+/// way when the stream opens) turns the microphone on, and its end turns it off. It used to wait
+/// for the button every time: on 2026-12-13 that took 30 s after answering, 27 s after coming back
+/// to the call, and had to be done again each time the stream was opened anew.
+///
+/// Turned off by hand during a call, it stays off until that call is over. A microphone turned on
+/// with no call (to dictate, say) stays on until it is turned off or a call has come and gone.
+///
+/// Called with every call poll (once a second). "ringing" changes nothing either way: a second
+/// call ringing during the first must not hang the microphone up.
+- (void)followCall {
+    if ([_gatewayCallState isEqualToString:@"active"]) {
+        _callIdlePolls = 0;
+        if (!_callActive) {
+            _callActive = YES;
+            _micOffForThisCall = NO;
+            _micForCall = _micUplink.running;
+            Log(LOG_I, @"Calls: a call is in progress on the phone%@", _micUplink.running ? @" (microphone already on)" : @"");
+        }
+        // In the background the microphone cannot be started; not every second while it fails.
+        if (!_micUplink.running && !_micBusy && !_micOffForThisCall && CACurrentMediaTime() - _micCallTriedAt >= 5
+            && [UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
+            _micCallTriedAt = CACurrentMediaTime();
+            _micForCall = YES;
+            Log(LOG_I, @"Mic uplink: on for the call");
+            [self setMic:YES quietly:YES];
+        }
+        return;
+    }
+    if (!_callActive || ![_gatewayCallState isEqualToString:@"idle"] || ++_callIdlePolls < 3) {
+        return;
+    }
+    _callActive = NO;
+    _micOffForThisCall = NO;
+    Log(LOG_I, @"Calls: the call on the phone is over%@", _micForCall && _micUplink.running ? @"; microphone off" : @"");
+    if (_micForCall && _micUplink.running) {
+        [self setMic:NO quietly:YES];
+    }
+    _micForCall = NO;
 }
 
 /// At the ear: a black sheet over everything that takes every touch, and the backlight down, the
