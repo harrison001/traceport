@@ -1426,6 +1426,17 @@ enum { kMicFrameBytes = 640 };              // 20 ms of 16 kHz mono s16
 }
 
 - (void)pictureInPictureClosed:(NSNotification *)notification {
+#if !TARGET_OS_TV
+    // Not during a call: the stream is the call's sound and its microphone. On 2026-12-13 the small
+    // picture went away twice within two seconds of appearing (22:46:33, 23:00:49), the second time
+    // in the middle of a call, which went on at home with nobody able to hear or speak. The check
+    // that runs every minute in the background (backgroundCheck:) ends the stream once the call is
+    // over.
+    if ((_gatewayCallState != nil && ![_gatewayCallState isEqualToString:@"idle"]) || _micUplink.running) {
+        Log(LOG_I, @"Picture in Picture closed while away, during a call; keeping the stream for its sound and microphone");
+        return;
+    }
+#endif
     Log(LOG_I, @"Picture in Picture closed while away; ending the stream");
     [self returnToMainFrame];
 }
