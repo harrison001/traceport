@@ -336,6 +336,9 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     /// calls that just ended here (declined, hung up, handed to the stream) → when. The stream's
     /// polling can still see such a call on the gateway for a moment; it must not ring again.
     NSMutableDictionary<NSUUID *, NSDate *> *_ended;
+    /// Calls answered here and handed to the stream, and when: such a call never rings here again
+    /// (see handOffAnsweredCalls).
+    NSMutableDictionary<NSUUID *, NSDate *> *_taken;
     NSMutableSet<NSString *> *_silenced;                 // calls a Focus kept from ringing (a notice is up)
     CXCallController *_callController;
     /// call-backs reported to CallKit only so they show in Recents → what to run once ended
@@ -355,6 +358,7 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     }
     _calls = [NSMutableDictionary dictionary];
     _ended = [NSMutableDictionary dictionary];
+    _taken = [NSMutableDictionary dictionary];
     _silenced = [NSMutableSet set];
     _callController = [[CXCallController alloc] init];
     _outgoing = [NSMutableDictionary dictionary];
@@ -668,8 +672,8 @@ static NSString *CallAppName(NSDictionary *call) {
         NSString *st = [c[@"state"] isKindOfClass:[NSString class]] ? c[@"state"] : @"";
         BOOL ringing = [st isEqualToString:@"incoming"] || [st isEqualToString:@"waiting"];
         NSMutableDictionary *known = _calls[uuid];
-        if (ringing && known == nil && [self endedRecently:uuid]) {
-            continue; // finished here a moment ago; the gateway has not caught up yet
+        if (ringing && known == nil && ([self endedRecently:uuid] || [self taken:uuid])) {
+            continue; // finished here a moment ago, or answered here: the gateway has not caught up yet
         }
         if (ringing && known == nil) {
             NSMutableDictionary *ev = [c mutableCopy];
@@ -737,6 +741,7 @@ static NSString *CallAppName(NSDictionary *call) {
             [self control:@"release" uuid:uuid done:^(BOOL ok, NSString *hostUuid) {}];
             [_calls removeObjectForKey:uuid];
             _ended[uuid] = [NSDate date];
+            _taken[uuid] = [NSDate date];
             any = YES;
         }
     }
@@ -744,6 +749,21 @@ static NSString *CallAppName(NSDictionary *call) {
         _handedOff = [NSDate date];
     }
     return any;
+}
+
+/// Was this call answered here and handed to the stream? Then it must not ring here again,
+/// however long the gateway goes on listing it as ringing. "Ended recently" covers a minute, the
+/// time a gateway needs to catch up; on 2026-12-13 its notification service was stuck, the call
+/// answered at 22:43:56 was still listed as ringing at 22:44:58, and it rang here a second time —
+/// in the middle of the call it was, which took the audio away from the stream and the microphone.
+/// A call's id is its own, so nothing else is kept from ringing by this.
+- (BOOL)taken:(NSUUID *)uuid {
+    for (NSUUID *u in _taken.allKeys) {
+        if (-[_taken[u] timeIntervalSinceNow] > 6 * 3600) {
+            [_taken removeObjectForKey:u];
+        }
+    }
+    return _taken[uuid] != nil;
 }
 
 - (BOOL)endedRecently:(NSUUID *)uuid {
