@@ -11,6 +11,9 @@
 #import <UserNotifications/UserNotifications.h>
 #import <PushKit/PushKit.h>
 #import <CallKit/CallKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <QuartzCore/QuartzCore.h>
+#import "TPMicUplink.h"
 
 /// The gateway's action port sits this far above the host's TLS port, one per Sunshine instance.
 static const unsigned short actionPortOffset = 200;
@@ -343,6 +346,17 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     CXCallController *_callController;
     /// call-backs reported to CallKit only so they show in Recents → what to run once ended
     NSMutableDictionary<NSUUID *, NSDictionary *> *_outgoing;
+    /// The microphone of a call answered here (callMicrophone…): the gateway that answered, while
+    /// that microphone is the call centre's to turn on or off; nil once a stream view has it.
+    NSString *_micBase;
+    NSString *_micHost;                                  // … the uuid of that gateway's host, "" if not known
+    NSUUID *_micCall;                                    // … the call, while the system still shows it
+    CFTimeInterval _micAnswered;                         // when it was answered
+    int _micTries;
+    NSTimer *_micWatch;
+    BOOL _micPolling;
+    int _micIdle, _micDark;
+    BOOL _systemHasAudio;                                // between the system call's activate and deactivate
 }
 
 + (instancetype)shared {
@@ -380,7 +394,35 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     _registry = [[PKPushRegistry alloc] initWithQueue:dispatch_get_main_queue()];
     _registry.delegate = self;
     _registry.desiredPushTypes = [NSSet setWithObject:PKPushTypeVoIP];
+#if DEBUG
+    [self debugAnsweredCall];
+#endif
 }
+
+#if DEBUG
+/// What follows an answer the gateway has confirmed, without a call or the system's call screen
+/// (the simulator has neither): the microphone as for an answered call, the hand-off, the phone's
+/// stream opening. Launch with
+///   -TPDebugAnsweredCall <host uuid> -TPDebugAnsweredBase https://<gateway>:<action port>
+- (void)debugAnsweredCall {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSString *host = [d stringForKey:@"TPDebugAnsweredCall"], *base = [d stringForKey:@"TPDebugAnsweredBase"];
+    if (host.length == 0 || base.length == 0) {
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        Log(LOG_I, @"Calls: (debug) as if a call on %@ had just been answered through %@", host, base);
+        [self callMicrophoneFor:[NSUUID UUID] gateway:base host:host];
+        self->_handedOff = [NSDate date];                // as handOffAnsweredCalls, with no system call to end
+        self->_micCall = nil;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self startCallMicrophone:@"the call was handed to the stream"];
+        });
+        TracePortPendingCallHost = host;
+        [[NSNotificationCenter defaultCenter] postNotificationName:TracePortOpenHostNotification object:host];
+    });
+}
+#endif
 
 #pragma mark PushKit
 
@@ -575,6 +617,9 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         [_provider reportCallWithUUID:uuid endedAtDate:nil reason:reason];
         [_calls removeObjectForKey:uuid];
         _ended[uuid] = [NSDate date];
+        if ([uuid isEqual:_micCall]) {
+            [self stopCallMicrophone:@"the call ended"];
+        }
         return;
     }
     if (known != nil) {
@@ -696,12 +741,12 @@ static NSString *CallAppName(NSDictionary *call) {
 /// its LAN address); asking them one after the other let a hang-up wait 15 s for a reply lost on
 /// the Tailscale path. So every address is asked at once and the first to succeed wins; the others'
 /// answers ("no such call", once it is done) are ignored.
-- (void)control:(NSString *)action uuid:(NSUUID *)uuid done:(void (^)(BOOL ok, NSString *_Nullable hostUuid))done {
+- (void)control:(NSString *)action uuid:(NSUUID *)uuid done:(void (^)(BOOL ok, NSString *_Nullable hostUuid, NSString *_Nullable base))done {
     NSDictionary<NSString *, NSDictionary *> *all = [PhoneActionClient knownGateways];
     id gw = _calls[uuid][@"gateway"];
     NSArray<NSString *> *bases = [gw isKindOfClass:[NSString class]] ? @[gw] : all.allKeys;
     if (bases.count == 0) {
-        done(NO, nil);
+        done(NO, nil, nil);
         return;
     }
     __block BOOL finished = NO;
@@ -718,12 +763,12 @@ static NSString *CallAppName(NSDictionary *call) {
             if ([result[@"ok"] boolValue]) {
                 finished = YES;
                 Log(LOG_I, @"Calls: %@ → %@ (%@)", action, result[@"done"], base);
-                done(YES, g[@"uuid"]);
+                done(YES, g[@"uuid"], base);
             } else {
                 Log(LOG_W, @"Calls: %@ at %@ failed: %@", action, base, result[@"error"] ?: @"unreachable");
                 if (pending == 0) {
                     finished = YES;
-                    done(NO, nil);
+                    done(NO, nil, nil);
                 }
             }
         }];
@@ -738,7 +783,7 @@ static NSString *CallAppName(NSDictionary *call) {
             [_provider reportCallWithUUID:uuid endedAtDate:nil reason:CXCallEndedReasonAnsweredElsewhere];
             // tell the gateway, so the call's end does not come back as a push (which PushKit
             // would make us show as one more ring)
-            [self control:@"release" uuid:uuid done:^(BOOL ok, NSString *hostUuid) {}];
+            [self control:@"release" uuid:uuid done:^(BOOL ok, NSString *hostUuid, NSString *base) {}];
             [_calls removeObjectForKey:uuid];
             _ended[uuid] = [NSDate date];
             _taken[uuid] = [NSDate date];
@@ -747,8 +792,159 @@ static NSString *CallAppName(NSDictionary *call) {
     }
     if (any) {
         _handedOff = [NSDate date];
+        _micCall = nil;                                  // no longer a call the system shows
+        // its microphone starts when the system has let go of the audio session
+        // (didDeactivateAudioSession); should that not come, soon anyway
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self startCallMicrophone:@"the call was handed to the stream"];
+        });
     }
     return any;
+}
+
+#pragma mark The microphone of a call answered here
+
+/// How long after the answer TracePort is given to come to the front before the microphone is
+/// started inside the system call (2026-12-20: iOS brought it forward in 0.7 s).
+static const double kMicInCallAfter = 1.0;
+
+// **The reply starts with the answer, not with the stream.** The call's sound comes through the
+// phone's stream, and the microphone used to come with it: the stream view turned it on once the
+// stream was open and its poll had seen the call. On 2026-12-20 (a FaceTime call to the phone at home) that was
+// 5.3 s after the answer — 0.7 s for TracePort to come to the front, 2.2 s for the system's call
+// screen to go away after the hand-off, 1.0 s to the stream view's first poll, 1.3 s to turn the
+// microphone on — and the caller, who had heard nothing, left at 5.1 s.
+//
+// So the call centre turns the microphone on itself, towards the gateway that answered:
+// - TracePort in front (now, or within a second of the answer): the system call is ended at once
+//   (handOffAnsweredCalls), and the microphone starts the moment the system lets go of the audio
+//   session — while its call screen is still going away.
+// - TracePort not in front a second after the answer (answered on the lock screen): it starts
+//   inside the system call, whose audio session lets it run there. When TracePort comes to the
+//   front the hand-off stops it for a moment, and it comes back as above.
+// The stream view, when it opens, finds it on and takes it over (takeCallMicrophone); until then
+// the call centre asks the gateway every two seconds whether the call is still there, and turns
+// the microphone off when it is not.
+//
+// Failing — the microphone not allowed yet, the session not free — it is left to the stream view,
+// which turns it on as before.
+- (void)callMicrophoneFor:(NSUUID *)uuid gateway:(nullable NSString *)base host:(nullable NSString *)hostUuid {
+    if (base == nil) {
+        return;
+    }
+    if ([AVAudioSession sharedInstance].recordPermission != AVAudioSessionRecordPermissionGranted) {
+        Log(LOG_I, @"Calls: microphone not allowed yet; the stream will ask");
+        return;
+    }
+    _micBase = base;
+    _micHost = hostUuid ?: @"";
+    _micCall = uuid;
+    _micAnswered = CACurrentMediaTime();
+    _micTries = 0;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMicInCallAfter * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // still the system's call: TracePort did not come to the front
+        if (self->_micCall != nil && [self->_micCall isEqual:uuid] && self->_systemHasAudio) {
+            [self startCallMicrophone:@"inside the system call"];
+        }
+    });
+}
+
+- (void)startCallMicrophone:(NSString *)why {
+    NSString *base = _micBase;
+    if (base == nil) {
+        return;
+    }
+    TPMicUplink *mic = [TPMicUplink shared];
+    if (mic.running) {
+        if (mic.waitingForHost != nil) {
+            [mic comeBackIfDown:why];                    // ours, and the hand-off stopped it
+        } else {
+            _micBase = nil;                              // a stream view has it on already: its own
+        }
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:base];
+    if (url.host == nil) {
+        _micBase = nil;
+        return;
+    }
+    mic.micPort = [TPMicUplink portForHttpsPort:url.port.intValue - actionPortOffset];
+    NSString *failed = [mic startWithHost:url.host];
+    if (failed == nil) {
+        mic.waitingForHost = _micHost;
+        Log(LOG_I, @"Calls: microphone on %.1f s after the answer (%@)", CACurrentMediaTime() - _micAnswered, why);
+        [self watchCallMicrophone];
+        return;
+    }
+    if (++_micTries < 5) {
+        if (_micTries == 1) {
+            Log(LOG_W, @"Calls: microphone not on yet (%@; %@); trying again", why, failed);
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self startCallMicrophone:why];
+        });
+    } else {
+        Log(LOG_W, @"Calls: microphone could not be turned on (%@); left to the stream", failed);
+        _micBase = nil;
+    }
+}
+
+- (void)stopCallMicrophone:(NSString *)why {
+    [_micWatch invalidate];
+    _micWatch = nil;
+    BOOL had = _micBase != nil;
+    _micBase = nil;
+    _micCall = nil;
+    TPMicUplink *mic = [TPMicUplink shared];
+    if (mic.waitingForHost != nil) {                     // nobody took it over
+        Log(LOG_I, @"Calls: microphone off (%@)", why);
+        [mic stop];
+    } else if (had) {
+        Log(LOG_I, @"Calls: the call's microphone is no longer needed here (%@)", why);
+    }
+}
+
+- (void)watchCallMicrophone {
+    [_micWatch invalidate];
+    _micIdle = _micDark = 0;
+    _micPolling = NO;
+    NSString *base = _micBase;
+    _micWatch = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
+        if (self->_micBase == nil || ![self->_micBase isEqualToString:base] || [TPMicUplink shared].waitingForHost == nil) {
+            // a stream view took the microphone (it follows the call from here), or it was turned off
+            [timer invalidate];
+            if (self->_micWatch == timer) {
+                self->_micWatch = nil;
+                self->_micBase = nil;
+            }
+            return;
+        }
+        if (self->_micPolling) {
+            return;
+        }
+        self->_micPolling = YES;
+        PhoneActionClient *c = [[PhoneActionClient alloc] initWithBase:base serverCert:[PhoneActionClient knownGateways][base][@"cert"]];
+        [c fetchCall:^(NSDictionary *call) {
+            [c invalidate];
+            self->_micPolling = NO;
+            if (self->_micWatch != timer) {
+                return;
+            }
+            NSString *state = [call[@"state"] isKindOfClass:[NSString class]] ? call[@"state"] : nil;
+            if (state == nil) {
+                if (++self->_micDark >= 10) {
+                    [self stopCallMicrophone:@"the gateway has not answered for 20 s"];
+                }
+                return;
+            }
+            self->_micDark = 0;
+            if (![state isEqualToString:@"idle"]) {
+                self->_micIdle = 0;
+            } else if (++self->_micIdle >= 2) {
+                [self stopCallMicrophone:@"the call is over"];
+            }
+        }];
+    }];
 }
 
 /// Was this call answered here and handed to the stream? Then it must not ring here again,
@@ -784,6 +980,8 @@ static NSString *CallAppName(NSDictionary *call) {
 
 - (void)providerDidReset:(CXProvider *)provider {
     [_calls removeAllObjects];
+    _systemHasAudio = NO;
+    [self stopCallMicrophone:@"the system's calls were reset"];
 }
 
 - (void)provider:(CXProvider *)provider performAnswerCallAction:(CXAnswerCallAction *)action {
@@ -792,7 +990,7 @@ static NSString *CallAppName(NSDictionary *call) {
     // that had already ended at home)
     NSMutableDictionary *call = _calls[action.callUUID];
     call[@"answering"] = @YES;
-    [self control:@"answer" uuid:action.callUUID done:^(BOOL ok, NSString *hostUuid) {
+    [self control:@"answer" uuid:action.callUUID done:^(BOOL ok, NSString *hostUuid, NSString *base) {
         if (!ok) {
             Log(LOG_W, @"Calls: answer did not reach the phone; nothing to hand to the stream");
             [action fail];
@@ -803,6 +1001,7 @@ static NSString *CallAppName(NSDictionary *call) {
         [now removeObjectForKey:@"answering"];
         now[@"answered"] = @YES;
         [action fulfill];
+        [self callMicrophoneFor:action.callUUID gateway:base host:hostUuid];
         // the call's sound comes through the phone's stream: open it. In front, the system call
         // steps aside right away; in the background or locked it stays (the green call indicator
         // leads back to TracePort) until TracePort comes to the front.
@@ -825,8 +1024,11 @@ static NSString *CallAppName(NSDictionary *call) {
     if (!tracked) {
         return;
     }
-    [self control:@"hangup" uuid:action.callUUID done:^(BOOL ok, NSString *hostUuid) {}];
+    [self control:@"hangup" uuid:action.callUUID done:^(BOOL ok, NSString *hostUuid, NSString *base) {}];
     [_calls removeObjectForKey:action.callUUID];
+    if ([action.callUUID isEqual:_micCall]) {
+        [self stopCallMicrophone:@"hung up here"];
+    }
 }
 
 /// Puts a call-back into this device's Recents: CallKit only records calls it was told about, so
@@ -874,10 +1076,20 @@ static NSString *CallAppName(NSDictionary *call) {
 
 - (void)provider:(CXProvider *)provider didDeactivateAudioSession:(AVAudioSession *)audioSession {
     Log(LOG_I, @"Calls: audio session released");
+    _systemHasAudio = NO;
+    // the answered call's microphone: now, not when the stream is open (callMicrophoneFor:)
+    if (_micCall == nil) {
+        [self startCallMicrophone:@"the system call let go of the audio"];
+    }
 }
 
 - (void)provider:(CXProvider *)provider didActivateAudioSession:(AVAudioSession *)audioSession {
     // the stream plays the call's sound and TPMicUplink records the reply in this same session
+    _systemHasAudio = YES;
+    // the session came later than the wait for TracePort to come to the front (callMicrophoneFor:)
+    if (_micCall != nil && _micBase != nil && CACurrentMediaTime() - _micAnswered >= kMicInCallAfter) {
+        [self startCallMicrophone:@"inside the system call"];
+    }
 }
 
 @end

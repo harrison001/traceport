@@ -8,6 +8,9 @@
 
 #import "Connection.h"
 #import "Utils.h"
+#if !TARGET_OS_TV
+#import "TPMicUplink.h"
+#endif
 
 #import <VideoToolbox/VideoToolbox.h>
 #import <QuartzCore/QuartzCore.h>
@@ -418,7 +421,18 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
     WatchAudioSession();
     // Mixed with other apps' sound rather than ducking it, as before
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    [session setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
+#if !TARGET_OS_TV
+    // A call answered a moment ago already has its microphone on (PhoneCallCenter), and the
+    // session is in play-and-record for it: setting playback here would take the microphone's
+    // input away for two seconds, until it noticed. The stream's sound plays in that session as
+    // it does whenever the microphone is on.
+    if ([TPMicUplink shared].holdsSession) {
+        Log(LOG_I, @"Audio: the microphone is on; keeping its audio session");
+    } else
+#endif
+    {
+        [session setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
+    }
     [session setActive:YES error:nil];
     SetAudioLimits();
     audioLimitsSet = CACurrentMediaTime();
